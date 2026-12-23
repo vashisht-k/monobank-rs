@@ -60,7 +60,11 @@ Rules, whichever framework you use:
   `ReceiverBuilder::relay_accounts`, or relay everything with `ReceiverBuilder::relay_any_account`;
   with none of these `build()` fails. Other accounts' events still reach the handler, just not
   the targets. A program can register with a relay instead of the bank: `Source::Relay` and
-  `Receiver::register`. With the `axum` feature, `ReceiverBuilder::on_rejected` sees every error
+  `Receiver::register`. To give other programs their own keys instead of the token,
+  `ReceiverBuilder::relay_api` with a `RelayApi` (admin secret, `account_token_check`,
+  `state_file`, `trusted_proxies`), then `Relay::issue_key` with a `KeyRequest` (scope,
+  `max_targets`, `expires_at`) and serve `/relay/v1` with `Relay::serve` or, with the `axum`
+  feature, `Receiver::relay_api_router`. The relay does not take targets over HTTP yet. With the `axum` feature, `ReceiverBuilder::on_rejected` sees every error
   `into_router` answers.
 - Only some accounts in the handler (personal and corporate receivers):
   `ReceiverBuilder::accounts` with the ids of the accounts and jars from client-info

@@ -153,6 +153,67 @@
 //!   [`MAX_HOPS`] (4) or more, means the event is processed here and not relayed, so
 //!   relays pointed at each other cannot loop.
 //!
+//! # HTTP API
+//!
+//! With [`relay_api`](super::ReceiverBuilder::relay_api), the relay also answers the
+//! `/relay/v1` endpoints of protocol `relay/1` ([`Relay::serve`], or with the `axum`
+//! feature [`Receiver::relay_api_router`](super::Receiver::relay_api_router)), and
+//! issues keys in code ([`Relay::issue_key`]). Bodies are JSON; times are unix
+//! seconds, `null` when unset. Every answer carries `X-Mono-Relay: 1`
+//! ([`PROTOCOL_HEADER`]) and `Cache-Control: no-store`.
+//!
+//! | Method and path | Who | Answer |
+//! |---|---|---|
+//! | `GET /relay/v1/info` | anyone | `200 {"protocol":"relay/1"}` |
+//! | `GET /relay/v1/whoami` | any credential | `200 {"kind","id","name","scope","maxTargets","expiresAt"}` |
+//! | `GET /relay/v1/keys` | account, admin | `200 {"keys":[…]}`, no secrets |
+//! | `POST /relay/v1/keys` | account, admin | `{"name","scope","maxTargets","expiresAt"}`, all optional → `200 {"id","key"}`; the key is shown only here |
+//! | `PATCH /relay/v1/keys/<id>` | account, admin | the fields to change → `200` with the key |
+//! | `DELETE /relay/v1/keys/<id>` | account, admin | `204`, no body |
+//!
+//! A key is `{"id","name","scope","maxTargets","expiresAt","createdAt","lastUsedAt"}`.
+//! `whoami` of the admin is `kind`, `id` and `name` `"admin"` with `maxTargets` `null`;
+//! of the account, `"account"` with `maxTargets` 1; both have the scope `{}`.
+//!
+//! Credentials come in `X-Token`:
+//!
+//! - a relay key, `mrk_` + 10 characters of `[a-z2-7]` + `_` + 43 of `[A-Za-z0-9_-]`
+//!   (only its SHA-256 is kept, in memory or in
+//!   [`state_file`](RelayApi::state_file));
+//! - the admin secret, if set (at least 32 characters, not in the key form);
+//! - the account's own monobank token, if
+//!   [`account_token_check`](RelayApi::account_token_check) is on: the relay asks the
+//!   bank's `GET /personal/client-info` and compares the `clientId` (the owner's, read
+//!   with the [`Source::Bank`] client, or
+//!   [`account_client_id`](RelayApi::account_client_id)). The relay asks the bank at
+//!   most once per 5 s, except for a token it accepted within a day; only the bank's
+//!   401 and 403 refuse a token. The token is never stored or logged.
+//!
+//! Errors have the bank's shape, `{"errCode","errText"}`:
+//!
+//! | Status | `errCode` | When |
+//! |---|---|---|
+//! | 400 | `BAD_REQUEST` | Not one JSON object, a repeated or unknown field, a wrong type, a name over 256 bytes, `expiresAt` past, `maxTargets` out of 1..=2147483647, a body over 64 KiB |
+//! | 400 | `BAD_FILTER` | `scope` is not a valid [`Filter`] |
+//! | 401 | `UNAUTHORIZED` | No `X-Token`, or an empty one |
+//! | 403 | `FORBIDDEN` | The credential is not accepted, or may not do this |
+//! | 404 | `NOT_FOUND` | No such key or path; any `/bank/*` path, always |
+//! | 405 | `METHOD_NOT_ALLOWED` | The path does not take the method; `Allow` lists those it takes |
+//! | 409 | `TOO_MANY_KEYS` | [`max_keys`](RelayApi::max_keys) are issued |
+//! | 429 | `RATE_LIMITED` | 10 failed credentials a minute from the address; `Retry-After` |
+//! | 500 | `INTERNAL_ERROR` | The state file could not be written; nothing changed |
+//! | 503 | `BANK_UNAVAILABLE` | The bank could not check an account token; `Retry-After` |
+//! | 503 | `SHUTTING_DOWN` | After [`Relay::shutdown`] |
+//!
+//! Only a refused credential counts toward the limit, so a valid key still works from
+//! an address that is limited. Behind a reverse proxy, give its address to
+//! [`trusted_proxies`](RelayApi::trusted_proxies): `X-Forwarded-For` is read only from
+//! those. An error text names nothing of the request but an unknown field, and that
+//! only to the account or the admin: the body is read after the credential.
+//!
+//! Registering targets over HTTP, the bank-compatible `/personal/webhook` and
+//! `/personal/client-info`, and taking over an existing webhook are not built yet.
+//!
 //! # Registering with a relay
 //!
 //! A receiver whose [`Source`] is [`Source::Relay`] registers with the relay's API
@@ -161,6 +222,7 @@
 //! the URL with a GET, as the bank does.
 
 mod accounts;
+mod api;
 mod deliver;
 mod filter;
 mod raw;
@@ -185,6 +247,12 @@ use tokio::time::Instant;
 use url::Url;
 
 pub(crate) use accounts::Accounts;
+pub(crate) use accounts::OwnerAccounts;
+pub(crate) use api::Api;
+pub use api::{
+    DEFAULT_MAX_KEYS, IssuedKey, KeyError, KeyId, KeyInfo, KeyRequest, KeyUpdate, PROTOCOL_HEADER,
+    RelayApi,
+};
 pub use filter::{Direction, Filter, FilterError};
 
 pub(crate) use self::deliver::Sender;
@@ -463,6 +531,8 @@ pub struct Relay {
     /// counting the queue the first is still draining as lost.
     shutting_down: tokio::sync::Mutex<()>,
     record: Arc<dyn Deduper>,
+    /// The HTTP API; `None` without `relay_api`.
+    api: Option<Api>,
 }
 
 /// The shutdown state the target tasks read.
@@ -514,7 +584,14 @@ impl Relay {
             gate: tokio::sync::RwLock::new(()),
             shutting_down: tokio::sync::Mutex::new(()),
             record,
+            api: None,
         }
+    }
+
+    /// The relay with its HTTP API.
+    pub(crate) fn with_api(mut self, api: Option<Api>) -> Self {
+        self.api = api;
+        self
     }
 
     /// The relay with `accounts` as the accounts whose events it passes on.

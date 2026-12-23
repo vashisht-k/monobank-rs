@@ -95,6 +95,12 @@ impl Client {
         }
     }
 
+    /// The transport, for the webhook relay's check of other tokens: its base URL and HTTP
+    /// client, never this client's token.
+    pub(crate) fn transport(&self) -> &Transport {
+        &self.transport
+    }
+
     /// The client: name, accounts, jars, the webhook URL, and the clients who gave
     /// them access as an accountant.
     ///

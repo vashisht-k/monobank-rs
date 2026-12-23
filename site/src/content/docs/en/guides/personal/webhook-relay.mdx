@@ -128,8 +128,44 @@ as `/webhooks/monobank/personal/<secret>` with the secret from
 
 Registering with a relay is the bank's own request, `POST /personal/webhook`, sent to the
 relay's API with the key it issued. The receiver still fetches the bank's key from
-`api.monobank.ua`, never from the relay. Running a relay that issues keys to other
-programs over HTTP is the next step of the relay and is not in the SDK yet.
+`api.monobank.ua`, never from the relay. A relay built with this SDK issues keys and
+answers `/relay/v1` (next section), but does not take registrations over HTTP yet:
+until it does, give it its targets in code.
+
+## Keys for other programs: the relay's HTTP API
+
+<Example example="monobank/webhook_relay#api" />
+
+`relay_api` turns on the relay's HTTP API, protocol `relay/1`. Serve it with any HTTP
+server through `relay().serve(method, path, &headers, &body, client_address)`, or with
+the `axum` feature through `relay_api_router()`. Serve it at the root of a host: monobank
+SDKs drop the path of a base URL.
+
+| Request | Who | Answer |
+|---|---|---|
+| `GET /relay/v1/info` | anyone | `{"protocol":"relay/1"}` |
+| `GET /relay/v1/whoami` | any credential | who the credential is, its scope and limits |
+| `GET /relay/v1/keys` | the account, the admin | the keys, without secrets |
+| `POST /relay/v1/keys` | the account, the admin | `{"id","key"}`: the key is shown only here |
+| `PATCH /relay/v1/keys/<id>` | the account, the admin | the changed key |
+| `DELETE /relay/v1/keys/<id>` | the account, the admin | `204`; the key stops working at once |
+
+All credentials come in `X-Token`, as with the bank:
+
+- **a relay key** (`mrk_…`) for one program, limited by its scope. The relay keeps only
+  its SHA-256, in memory or in `state_file` (mode `0600`, written atomically);
+- **the admin secret**, for you: at least 32 characters, it manages keys without the bank
+  token and keeps working when the bank is down;
+- **the account's own token**, with `account_token_check`: the relay asks the bank
+  whose token it is, at most once per 5 s, and remembers an accepted token for a day.
+  If the bank cannot answer, the answer is `503 BANK_UNAVAILABLE` with `Retry-After`,
+  never a refusal.
+
+After 10 refused credentials in a minute from one address, the relay answers `429
+RATE_LIMITED` with `Retry-After`; a valid key still works from there. Behind a reverse
+proxy, list its address in `trusted_proxies`, or every client counts as the proxy.
+Errors have the bank's shape, `{"errCode","errText"}`; the full table is in the
+`webhook::relay` docs.
 
 ## Personal data
 

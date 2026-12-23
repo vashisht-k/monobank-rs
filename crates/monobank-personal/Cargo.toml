@@ -16,8 +16,9 @@ rustls = ["monobank-core/rustls"]
 native-tls = ["monobank-core/native-tls"]
 # `configure_reqwest_0_13` on the client builders: adjust the reqwest 0.13 client.
 reqwest-0_13 = ["monobank-core/reqwest-0_13"]
-# `Receiver::into_router` and `impl IntoResponse for WebhookError`.
-axum = ["dep:axum", "monobank-core/axum", "tokio/rt"]
+# `Receiver::into_router`, `Receiver::relay_api_router` (axum's `tokio` feature, for the
+# client address in `ConnectInfo`) and `impl IntoResponse for WebhookError`.
+axum = ["dep:axum", "axum/tokio", "monobank-core/axum", "tokio/rt"]
 
 [dependencies]
 monobank-core = { workspace = true }
@@ -25,6 +26,9 @@ monobank-types = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true, features = ["raw_value"] }
 sha2 = { workspace = true }
+bytes = { workspace = true }
+getrandom = { workspace = true }
+subtle = { workspace = true }
 jiff = { workspace = true }
 thiserror = { workspace = true }
 base64 = { workspace = true }

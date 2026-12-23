@@ -8,8 +8,8 @@ needs the maintainer first.
 Status: approved by the maintainer on 2026-12-16. Implemented: the transport of
 `monobank-core` (#3), its webhook building blocks (#4); the public endpoints and jars
 of `monobank-personal` (#5), its personal API and statement stream (#6), its webhook
-receiver (#7) and the first step of its webhook relay (#55: static targets, the source
-option); the whole of `monobank-corporate` (#8); the `/api/merchant` endpoints
+receiver (#7) and the first steps of its webhook relay (#55: static targets, the source
+option; #56: the HTTP API's credentials and keys); the whole of `monobank-corporate` (#8); the `/api/merchant` endpoints
 and models of `monobank-acquiring` (#10), its webhook receiver, polling, basket and
 reconciliation (#11); the whole of `monobank-installment` (#12), its webhook receiver
 (#103); the corp-api calls of
@@ -114,7 +114,7 @@ test well are written by hand; parsers of untrusted input and cryptography are n
 | Dependency | Why |
 |---|---|
 | `reqwest` 0.13 (rustls, json) | HTTP/1.1+2, pooling, TLS, mTLS identity for Open Banking. Only `monobank-core` depends on it (the personal webhook relay reaches it through core's hidden path), and no reqwest type is public unless the user turns on `reqwest-0_13` (see "Public dependencies"). The TLS backend is a feature of each crate that makes HTTP calls (`rustls` by default, `native-tls`), not of the workspace entry, so it can be switched. reqwest 0.13's `rustls` uses aws-lc-rs (aws-lc-sys), which builds C code: it needs a C compiler on the build machine (CMake only for special builds such as FIPS). |
-| `tokio` (`time`, `sync`) | Sleeping for retries/limits, locks for the key cache. No runtime is started by the SDK. `monobank-personal` also takes `rt`: the webhook relay's delivery tasks, the one place the SDK runs work in the background (see "Webhooks"). `monobank-acquiring` and `monobank-installment` take `rt` only with their `axum` feature, for the router's `tokio::spawn` of each POST (installment has no other use of tokio at run time: its receiver fetches no key). |
+| `tokio` (`time`, `sync`) | Sleeping for retries/limits, locks for the key cache. No runtime is started by the SDK. `monobank-personal` also takes `rt`: the webhook relay's delivery tasks, the one place the SDK runs work in the background (see "Webhooks"), and, with the relay's HTTP API, the tasks that finish a key change or the owner's client-info read when the request that started it is dropped. `monobank-acquiring` and `monobank-installment` take `rt` only with their `axum` feature, for the router's `tokio::spawn` of each POST (installment has no other use of tokio at run time: its receiver fetches no key). |
 | `serde`, `serde_json` | JSON from the network, including webhooks from anyone on the internet: a hand-written parser is a security risk, and users' code interoperates with serde types. `monobank-types` has `serde_json` only as a dev-dependency, for its serde tests. `monobank-installment` turns on its `raw_value` feature to read a decimal's digits as sent (`arbitrary_precision` would change number handling for the whole tree). `monobank-business` turns it on too: corp-api sends balances as decimal JSON numbers, and reading their text keeps every digit, where `f64` would not. |
 | `jiff` 1.x | Time in the public API: `Timestamp` for unix times, `civil::Date` for dates, `Europe/Kyiv` where the API speaks local time. |
 | `thiserror` 2 | Error enums. |
@@ -124,13 +124,14 @@ test well are written by hand; parsers of untrusted input and cryptography are n
 | `tracing` | One span per request; no tokens or bodies at any level. The webhook receivers log a rejected delivery by its variant and status only. |
 | `k256` | secp256k1: corporate request signing, personal webhook verification. |
 | `p256` | P-256: acquiring webhook verification. |
-| `sha1`, `sha2`, `hmac` | Corporate key id (SHA-1 of the public key, the bank's choice), SHA-256 (also the dedup key of personal webhook events of an unknown type, over their raw `data`, read with `serde_json`'s `raw_value` feature, the dedup key of acquiring webhooks without `modifiedDate`, over the verified body, and the SHA-256 fingerprint by which Open Banking's `Debug` names the client certificate), installment HMAC with constant-time compare. |
+| `sha1`, `sha2`, `hmac` | Corporate key id (SHA-1 of the public key, the bank's choice), SHA-256 (also the dedup key of personal webhook events of an unknown type, over their raw `data`, read with `serde_json`'s `raw_value` feature, the dedup key of acquiring webhooks without `modifiedDate`, over the verified body, the SHA-256 fingerprint by which Open Banking's `Debug` names the client certificate, and the digests the personal relay keeps of its keys, its admin secret and the account tokens it checked), installment HMAC with constant-time compare. |
+| `subtle` 2 (personal) | Constant-time comparison of the relay's key and admin-secret digests and of the account's `clientId`; a hand-written loop can be turned back into an early exit by the optimizer. Already in the tree through the crypto crates. |
 | `base64` | Already in the tree through reqwest, so it costs nothing to use. Open Banking's test-certificate desk takes the CSR as base64 of its PEM. |
 | `url` | `Url` and its `Host` (loopback check of base URLs, the proxy URL, links the API crates parse; in `monobank-laravel`, the origin the `monobank:webhook` command shows, read as the bank reads the URL, not by scanning the string); reqwest is built on it, so it costs nothing. Not public. |
-| `getrandom` | Randomness for UUIDs, jitter and webhook claim tokens (`ClaimToken::random`) (already in the tree through the crypto crates). Corporate signatures need none: they are deterministic (RFC 6979). Also a dev-dependency of the facade: the order codes of the `jar_payments` example. |
+| `getrandom` | Randomness for UUIDs, jitter, webhook claim tokens (`ClaimToken::random`) and the personal relay's keys and state-file temp names (already in the tree through the crypto crates). Corporate signatures need none: they are deterministic (RFC 6979). Also a dev-dependency of the facade: the order codes of the `jar_payments` example. |
 | `sec1` | Reads the corporate key's SEC1 structure, to say why a key is refused (wrong curve, public key not matching). Already in the tree through `k256`. |
 | `laravel-rust` 0.5 (`monobank-laravel` only, no default features) | The framework that crate plugs into (`ServiceProvider`, `Section`, the container). Default features off, so the package does not force Inertia and MiniJinja on apps. Needs Rust 1.99, hence the crate's own `rust-version`. |
-| `axum` 0.8 (optional) | Ready webhook handlers. In `monobank-core` only for `impl IntoResponse for WebhookError` (the orphan rule puts it next to the type). Optional in `monobank-personal`, `monobank-acquiring` and `monobank-installment` for `Receiver::into_router`; a dev-dependency of those crates (the router's tests serve it) and of the facade, whose `jar_payments` and `acquiring_axum` examples serve the webhook with it. |
+| `axum` 0.8 (optional) | Ready webhook handlers. In `monobank-core` only for `impl IntoResponse for WebhookError` (the orphan rule puts it next to the type). Optional in `monobank-personal`, `monobank-acquiring` and `monobank-installment` for `Receiver::into_router` (and personal's `Receiver::relay_api_router`, which turns on axum's `tokio` feature: the client address comes in `ConnectInfo`, which exists only with it; an app that serves with `axum::serve` has it on anyway); a dev-dependency of those crates (the router's tests serve it) and of the facade, whose `jar_payments` and `acquiring_axum` examples serve the webhook with it. |
 | `wiremock` (testkit, dev) | Mock HTTP server for tests. |
 | `percent-encoding` (testkit) | Decode the statement account as one path segment, including escaped slashes. Already in the tree through url. |
 | `proptest` (dev) | Property tests for money, parsing and signatures. |
@@ -166,7 +167,7 @@ its breaking release would be ours too. So the public API names only crates that
 | Crate | Where it is public | Why it may be |
 |---|---|---|
 | `http` 1 | `Method`, `StatusCode`, `HeaderMap` in errors, responses and webhook receivers | The common vocabulary of Rust HTTP; 1.x since 2023. |
-| `bytes` 1 | `Bytes` of the installment PDF documents | 1.x; what HTTP bodies are made of. |
+| `bytes` 1 | `Bytes` of the installment PDF documents and of the personal relay API's answers (`http::Response<Bytes>`) | 1.x; what HTTP bodies are made of. |
 | `serde` 1, `serde_json` 1 | `Serialize`/`Deserialize` of the models, `Value` in a few | 1.x; users interoperate with serde anyway. |
 | `jiff` 1 | `Timestamp`, `civil::Date` | 1.x; time in the API. |
 | `futures-core` 0.3 | `Stream` of the paginators | 0.x, but the ecosystem's stream trait, unchanged since 2019; there is no 1.x to use instead. |
@@ -625,7 +626,10 @@ Rules that make this so:
   behaves the same inside any runtime the application owns. The one exception, opted
   into by adding relay targets to the personal receiver, is the relay's delivery
   tasks: spawned on the runtime the receiver is called from, bounded, and stopped by
-  `shutdown(timeout)` (see the relay under "Per-API notes").
+  `shutdown(timeout)` (see the relay under "Per-API notes"). With the relay's HTTP API,
+  a key change and the owner's client-info read also run in a task of their own, so a
+  dropped request does not cut them short; each ends with its change or read (without
+  a runtime, a key change runs inline).
 
 Written against and checked with `laravel-rust` 0.5.0 (released 2026-12-22; Rust 1.99): each 0.x
 minor may break these notes, so a new minor is a re-check of them and of
@@ -913,7 +917,9 @@ Reports from monobank's developer chat (#71), separate from the API contracts:
   claim is released by its token. The docs tell users of `handle` and `receive` in
   their own handlers to spawn too.
   Relay (`monobank_personal::webhook::relay`, protocol `relay/1` of
-  plans/webhook-relay.md, #55; step 2, the HTTP API, is #56). Options on the same
+  plans/webhook-relay.md, #55; the HTTP API's credentials and keys, #56, are below;
+  targets over HTTP, the bank-compatible endpoints and `adopt_existing` are not built
+  yet). Options on the same
   receiver builder: `relay_to(url, Filter)` and `relay_to_with(url, predicate)` for
   static targets, `allow_insecure_relay_targets`, `relay_record(deduper)`,
   `max_event_age`, `source(Source::Bank(client) | Source::Relay { api_url, key })`;
@@ -982,6 +988,46 @@ Reports from monobank's developer chat (#71), separate from the API contracts:
   list nor the opt-out do not build. `Source`'s `Debug` shows only the origin of a
   relay's `api_url`. The bank's key always comes from the receiver's `key_client`, whatever the
   source; a test checks the relay API is never asked for `/bank/sync`.
+  The relay's HTTP API (#56, `relay/api/`), its wire behaviour matched with
+  go-monobank-sdk #231: `relay_api(RelayApi)` on the builder (the ingress URL, an
+  optional admin secret of at least 32 characters not in the key form, kept only as its
+  SHA-256; `account_token_check(client)` with `account_client_id` or a bank source;
+  `state_file`, `trusted_proxies` as IPs or CIDR text, `max_keys`, 256 by default);
+  `Relay::serve(method, path_and_query, &headers, &body, client_addr) ->
+  http::Response<Bytes>`, framework-free, and with `axum` `Receiver::relay_api_router`
+  (reads 64 KiB + 1 of the body and the peer from `ConnectInfo`); in code
+  `Relay::issue_key`, `keys`, `update_key`, `revoke_key`, with their own `KeyError`
+  (like `FilterError`, a value the caller acts on: `code()` is the protocol's
+  `errCode`). Routes `/relay/v1/info`, `whoami`, `keys`, `keys/<id>`, in the order of
+  plans/webhook-relay.md ("Serving"); every answer `X-Mono-Relay: 1`, `Cache-Control:
+  no-store`. Credentials (`credentials.rs`): a key by position (`mrk_` + 10 of
+  `[a-z2-7]` + `_` + 43 of base64url), looked up by id and compared by SHA-256 in
+  constant time; then the admin secret's digest; then the account check. Failed
+  credentials (only `403 FORBIDDEN` counts) are limited per address, 10 a minute, at
+  most 10,000 addresses (the oldest last failure forgotten, scanning at most 16), IPv6
+  by /64, `X-Forwarded-For` only from a trusted peer and then its right-most untrusted
+  hop (one it cannot read counts as `unknown@<proxy>`); an attempt is a guard that
+  counts as not failed when dropped, so a cancelled request holds no place. The account
+  check calls `GET /personal/client-info` through the check client's transport with the
+  value as a raw `X-Token`, no retries, 5 s; only 401 and 403 refuse; answers cached by
+  digest (accepted 10 min, refused 1 min, a bank failure for its wait of max(`Retry-After`,
+  5 s), at most 5 min: `503 BANK_UNAVAILABLE`); one check per token at a time, one bank
+  call per 5 s for the relay except for tokens accepted within 24 h (at most 1024, in
+  memory). The owner's `clientId` is read on a spawned task holding the owner's lock,
+  with a 5 s timeout, so a dropped request does not cancel it. The body is read after
+  the credential and the right to manage keys: one JSON object, no repeated key, no
+  unknown field (named, cut to 64 characters and escaped), `scope` by the strict
+  `Filter` reader on its own bytes, `maxTargets` 1..=2^31−1 as digits, `expiresAt`
+  digits up to 253402300799 or `null`, `name` up to 256 bytes. Keys (`keys.rs`): only
+  their SHA-256 is kept, in memory or in the state file (`state.rs`, `0600`, temp file,
+  fsync, rename, fsync of the directory; loading tidies temps, refuses unknown fields
+  and drops expired keys); changes are one at a time behind a tokio mutex held over
+  the file write, run in a spawned task on the blocking pool so a dropped request
+  cannot stop between the write and the change in memory; issue and update write
+  first, revoke takes effect at once and comes back if the write fails (`500
+  INTERNAL_ERROR`, the cause only in a `warn` after the lock is released). The
+  receiver's `Debug` and `RelayApi`'s show no secret, URL path or client id; `KeyInfo`
+  and the requests mask the key's name; `IssuedKey` holds the key in `Secret`.
 - **corporate**: key from PEM, SEC1 (`EC PRIVATE KEY`) or PKCS#8 (`PRIVATE KEY`),
   secp256k1 only (a P-256 key is refused, go-monobank-sdk loads it silently); its
   `Debug` shows only the key id. `X-Key-Id` = hex(SHA-1(uncompressed public point));

@@ -20,8 +20,8 @@ use monobank_core::{Error, InvalidRequest, Result, SignatureError};
 
 use super::event::{StatementEvent, WebhookEvent, parse};
 use super::relay::{
-    Accounts, DEFAULT_MAX_EVENT_AGE, Filter, RawEvent, Registration, Relay, Rule, Sender, Source,
-    Target, TargetUrl, event_time,
+    Accounts, DEFAULT_MAX_EVENT_AGE, Filter, OwnerAccounts, RawEvent, Registration, Relay,
+    RelayApi, Rule, Sender, Source, Target, TargetUrl, event_time,
 };
 use super::unparsed::UnparsedEvent;
 use super::verify::XSign;
@@ -282,6 +282,7 @@ impl Receiver {
             source: None,
             relay_accounts: Vec::new(),
             relay_any_account: false,
+            relay_api: None,
             accounts: None,
             on_other_account: None,
             #[cfg(feature = "axum")]
@@ -895,6 +896,7 @@ pub struct ReceiverBuilder {
     /// Accounts relayed besides the owner's.
     relay_accounts: Vec<AccountId>,
     relay_any_account: bool,
+    relay_api: Option<RelayApi>,
     /// `None`: every account; `Some`, even empty: the ones listed (checked by `build`).
     accounts: Option<Vec<AccountId>>,
     on_other_account: Option<OtherAccountHook>,
@@ -916,6 +918,7 @@ impl fmt::Debug for ReceiverBuilder {
             .field("source", &self.source)
             .field("relay_accounts", &self.relay_accounts.len())
             .field("relay_any_account", &self.relay_any_account)
+            .field("relay_api", &self.relay_api)
             .field("accounts", &self.accounts.as_ref().map(Vec::len))
             .finish_non_exhaustive()
     }
@@ -1219,7 +1222,17 @@ impl ReceiverBuilder {
         self
     }
 
-    /// Makes the receiver. Does no I/O: the key is fetched by the first delivery.
+    /// Switches on the relay's HTTP API ([`RelayApi`]): relay keys over HTTP, served by
+    /// [`Relay::serve`](super::relay::Relay::serve). With a [`Source::Bank`] client,
+    /// the API's account-token check reads the owner's `clientId` with it (sharing the
+    /// account rule's reads of client-info). See "HTTP API" in [`relay`](super::relay).
+    pub fn relay_api(mut self, api: RelayApi) -> Self {
+        self.relay_api = Some(api);
+        self
+    }
+
+    /// Makes the receiver. Does no network I/O: the key is fetched by the first
+    /// delivery. With a [`RelayApi::state_file`], reads that file.
     ///
     /// # Errors
     ///
@@ -1237,7 +1250,12 @@ impl ReceiverBuilder {
     ///   [`Source::Bank`], [`relay_accounts`](Self::relay_accounts) and
     ///   [`relay_any_account`](Self::relay_any_account);
     /// - a [`Source::Relay`] whose `api_url` is not a valid base URL;
-    /// - [`accounts`](Self::accounts) with no ids, or with an empty id.
+    /// - [`accounts`](Self::accounts) with no ids, or with an empty id;
+    /// - [`relay_api`](Self::relay_api) options out of bounds: an ingress URL that is not
+    ///   an absolute URL, an admin secret under 32 characters or in the form of a relay
+    ///   key, an account-token check with no way to know the account's `clientId`, a
+    ///   trusted proxy that is not an address or network, `max_keys` of 0, or a state
+    ///   file that cannot be read (the message says why, never the path).
     ///
     /// [`Error::InsecureUrl`](monobank_core::Error::InsecureUrl) for a target or relay
     /// source with plain `http` to another machine, and
@@ -1283,9 +1301,14 @@ impl ReceiverBuilder {
         };
         let record = self.relay_record.take().unwrap_or_else(memory);
         let owner = match &self.source {
-            Some(Source::Bank(client)) => Some(client.clone()),
+            Some(Source::Bank(client)) => Some(Arc::new(OwnerAccounts::new(client.clone()))),
             _ => None,
         };
+        let api = self
+            .relay_api
+            .take()
+            .map(|api| api.build(owner.clone()))
+            .transpose()?;
         let accounts = if self.relay_any_account {
             Accounts::Any
         } else {
@@ -1298,7 +1321,9 @@ impl ReceiverBuilder {
             }
             Accounts::listed(&self.relay_accounts, owner)
         };
-        let relay = Relay::new(targets, sender, record).with_accounts(accounts);
+        let relay = Relay::new(targets, sender, record)
+            .with_accounts(accounts)
+            .with_api(api);
         let source = self
             .source
             .take()
@@ -1321,6 +1346,27 @@ mod with_axum {
     use crate::webhook::{WebhookError, WebhookEvent};
 
     type BoxError = Box<dyn std::error::Error + Send + Sync + 'static>;
+
+    /// What the relay API's router reads of a body: one byte past the API's limit, so
+    /// the API sees that it is too large.
+    const API_BODY_CAP: usize = (64 << 10) + 1;
+
+    /// The body, read up to `cap` bytes; a body that breaks off is what came of it.
+    async fn read_capped(body: axum::body::Body, cap: usize) -> Vec<u8> {
+        use futures_util::StreamExt as _;
+        let mut stream = body.into_data_stream();
+        let mut out = Vec::new();
+        while out.len() < cap {
+            match stream.next().await {
+                Some(Ok(chunk)) => {
+                    let room = cap - out.len();
+                    out.extend_from_slice(chunk.get(..room.min(chunk.len())).unwrap_or_default());
+                }
+                _ => break,
+            }
+        }
+        out
+    }
 
     /// Logs a POST the router answers with an error: the variant and status only,
     /// never the body, URL or ids.
@@ -1424,6 +1470,74 @@ mod with_axum {
             Router::new()
                 .route("/", get(async || StatusCode::OK).post(post))
                 .layer(DefaultBodyLimit::max(limit))
+        }
+
+        /// A ready [`axum::Router`] for the relay's HTTP API ([`RelayApi`]): every
+        /// request goes to [`Relay::serve`](crate::webhook::relay::Relay::serve), with
+        /// the client address from axum's `ConnectInfo<SocketAddr>` when the server
+        /// was made with `into_make_service_with_connect_info` (otherwise none, and all
+        /// clients share one counter of failed credentials; see
+        /// [`RelayApi::trusted_proxies`] behind a proxy).
+        ///
+        /// It answers every path (a fallback): serve it as the router of the API host,
+        /// and nest the webhook in it if the ingress is on the same host. Bodies are read
+        /// up to the API's limit of 64 KiB and one byte more, so a larger body gets the
+        /// API's own `400 BAD_REQUEST`.
+        ///
+        /// Needs the `axum` feature.
+        ///
+        /// [`RelayApi`]: crate::webhook::relay::RelayApi
+        /// [`RelayApi::trusted_proxies`]: crate::webhook::relay::RelayApi::trusted_proxies
+        ///
+        /// ```no_run
+        /// use monobank_personal::webhook::relay::RelayApi;
+        /// use monobank_personal::webhook::{Receiver, WebhookEvent};
+        ///
+        /// # async fn run() -> Result<(), Box<dyn std::error::Error>> {
+        /// let receiver = Receiver::builder()
+        ///     .relay_any_account()
+        ///     .relay_api(RelayApi::new("https://relay.example/mono/hook"))
+        ///     .build()?;
+        /// let app = receiver.relay_api_router().nest(
+        ///     "/mono/hook",
+        ///     receiver.clone().into_router(|_: WebhookEvent| async {
+        ///         Ok::<_, std::convert::Infallible>(())
+        ///     }),
+        /// );
+        /// let listener = tokio::net::TcpListener::bind("0.0.0.0:8443").await?;
+        /// axum::serve(
+        ///     listener,
+        ///     app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        /// )
+        /// .await?;
+        /// # Ok(())
+        /// # }
+        /// ```
+        pub fn relay_api_router(&self) -> Router {
+            let receiver = self.clone();
+            let api = move |request: axum::extract::Request| {
+                let receiver = receiver.clone();
+                async move {
+                    let peer = request
+                        .extensions()
+                        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+                        .map(|info| info.0.ip());
+                    let (parts, body) = request.into_parts();
+                    let target = parts
+                        .uri
+                        .path_and_query()
+                        .map_or_else(|| parts.uri.path().to_owned(), |pq| pq.as_str().to_owned());
+                    let body = read_capped(body, API_BODY_CAP).await;
+                    let answer = receiver
+                        .relay()
+                        .serve(parts.method, &target, &parts.headers, &body, peer)
+                        .await;
+                    answer.map(axum::body::Body::from)
+                }
+            };
+            Router::new()
+                .fallback(api)
+                .layer(DefaultBodyLimit::disable())
         }
     }
 }

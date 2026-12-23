@@ -1,12 +1,14 @@
 //! Which accounts' events a relay passes on: the owner's, plus those listed.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::Arc;
 use std::time::Duration;
 
+use tokio::runtime::Handle;
 use tokio::time::{Instant, timeout};
 
 use crate::client::Client;
-use crate::client_info::AccountId;
+use crate::client_info::{AccountId, ClientInfo};
 
 /// The bank answers `/personal/client-info` once per 60 s.
 const CLIENT_INFO_INTERVAL: Duration = Duration::from_secs(60);
@@ -15,6 +17,9 @@ const CLIENT_INFO_INTERVAL: Duration = Duration::from_secs(60);
 const ACCOUNTS_WAIT: Duration = Duration::from_secs(3);
 /// How many ids known not to be the owner's are remembered.
 const NOT_OWNER_LIMIT: usize = 1024;
+/// How long the read of the owner's `clientId` for the HTTP API's account check may
+/// take.
+const CLIENT_ID_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// The accounts whose events a relay passes on (maintainer, 2026-12-17).
 pub(crate) enum Accounts {
@@ -26,15 +31,15 @@ pub(crate) enum Accounts {
     /// client-info.
     Listed {
         extra: HashSet<String>,
-        owner: Option<Box<OwnerAccounts>>,
+        owner: Option<Arc<OwnerAccounts>>,
     },
 }
 
 impl Accounts {
-    pub(crate) fn listed(extra: &[AccountId], owner: Option<Client>) -> Self {
+    pub(crate) fn listed(extra: &[AccountId], owner: Option<Arc<OwnerAccounts>>) -> Self {
         Self::Listed {
             extra: extra.iter().map(|id| id.as_str().to_owned()).collect(),
-            owner: owner.map(|client| Box::new(OwnerAccounts::new(client))),
+            owner,
         }
     }
 
@@ -60,15 +65,19 @@ impl Accounts {
 }
 
 /// The owner's account and jar ids from client-info, fetched when an event names an
-/// account not in the list and the bank's limit allows a call.
+/// account not in the list and the bank's limit allows a call; and the owner's
+/// `clientId`, which the HTTP API's account check compares tokens with. Both come from
+/// the same reads, under the same limit of one a minute.
 pub(crate) struct OwnerAccounts {
     client: Client,
-    state: tokio::sync::Mutex<OwnerState>,
+    state: Arc<tokio::sync::Mutex<OwnerState>>,
 }
 
 #[derive(Default)]
 struct OwnerState {
     ids: HashSet<String>,
+    /// The owner's `clientId`, once a read has succeeded.
+    client_id: Option<String>,
     /// Ids a read did not list although it started after their event arrived: an id
     /// never changes owner, so they are not read for again.
     not_owner: Recent,
@@ -76,11 +85,49 @@ struct OwnerState {
 }
 
 impl OwnerAccounts {
-    fn new(client: Client) -> Self {
+    pub(crate) fn new(client: Client) -> Self {
         Self {
             client,
-            state: tokio::sync::Mutex::new(OwnerState::default()),
+            state: Arc::new(tokio::sync::Mutex::new(OwnerState::default())),
         }
+    }
+
+    /// The owner's `clientId`, read from client-info when no read has succeeded yet,
+    /// under the same limit of one read a minute as the account rule; `None` when it
+    /// could not be read. The read runs in a task of its own with a 5 s timeout: a
+    /// caller that stops waiting does not stop it, because its answer also decides whose
+    /// events are relayed and the next read is a minute away.
+    pub(crate) async fn client_id(&self) -> Option<String> {
+        let mut state = Arc::clone(&self.state).lock_owned().await;
+        if let Some(id) = &state.client_id {
+            return Some(id.clone());
+        }
+        let now = Instant::now();
+        if state
+            .last_attempt
+            .is_some_and(|last| now.saturating_duration_since(last) < CLIENT_INFO_INTERVAL)
+        {
+            return None;
+        }
+        let runtime = Handle::try_current().ok()?;
+        state.last_attempt = Some(now);
+        let client = self.client.clone();
+        let read = runtime.spawn(async move {
+            match timeout(CLIENT_ID_TIMEOUT, client.client_info()).await {
+                Ok(Ok(info)) => {
+                    state.remember(&info);
+                    state.client_id.clone()
+                }
+                _ => {
+                    tracing::warn!(
+                        "monobank relay: the owner's clientId could not be read from \
+                         client-info; account tokens cannot be checked until a later read"
+                    );
+                    None
+                }
+            }
+        });
+        read.await.ok().flatten()
     }
 
     /// Whether `account` is the owner's. When it cannot be told (the list could not be
@@ -113,12 +160,7 @@ impl OwnerAccounts {
         .await
         {
             Ok(Ok(info)) => {
-                state.ids = info
-                    .accounts
-                    .iter()
-                    .map(|a| a.id.as_str().to_owned())
-                    .chain(info.jars.iter().map(|j| j.id.as_str().to_owned()))
-                    .collect();
+                state.remember(&info);
                 if state.ids.contains(account) {
                     return true;
                 }
@@ -145,6 +187,19 @@ impl OwnerAccounts {
                 false
             }
         }
+    }
+}
+
+impl OwnerState {
+    /// Keeps what a read of client-info tells.
+    fn remember(&mut self, info: &ClientInfo) {
+        self.ids = info
+            .accounts
+            .iter()
+            .map(|a| a.id.as_str().to_owned())
+            .chain(info.jars.iter().map(|j| j.id.as_str().to_owned()))
+            .collect();
+        self.client_id = Some(info.client_id.as_str().to_owned());
     }
 }
 

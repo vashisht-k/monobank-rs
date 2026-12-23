@@ -5,7 +5,8 @@
 //! ```
 //!
 //! Builds a receiver that passes events on to three programs, answers a POST the bank
-//! never signed (401, nothing relayed), stops the relay and prints its targets. With
+//! never signed (401, nothing relayed), issues a relay key for another program and asks
+//! the relay's HTTP API who that key is, stops the relay and prints its targets. With
 //! `MONO_RELAY_KEY` set it also registers with a relay at `MONO_RELAY_API`, at
 //! `/webhooks/monobank/personal/<secret>`, the secret from
 //! `MONOBANK_PERSONAL_WEBHOOK_PATH_SECRET` (make one with
@@ -14,7 +15,7 @@
 use std::time::Duration;
 
 use monobank::personal::Category;
-use monobank::personal::webhook::relay::{Direction, Filter, Source};
+use monobank::personal::webhook::relay::{Direction, Filter, KeyRequest, RelayApi, Source};
 use monobank::personal::webhook::{HeaderMap, Receiver, WebhookEvent};
 
 // region: targets
@@ -74,6 +75,46 @@ async fn on_post(receiver: Receiver, headers: HeaderMap, body: Vec<u8>) -> u16 {
 }
 // endregion
 
+// region: api
+/// A relay that issues keys to other programs. Each program registers its own targets
+/// with its key and gets only what the key's scope allows, without the bank token.
+async fn relay_with_api(admin_secret: String) -> Result<(), Box<dyn std::error::Error>> {
+    let receiver = Receiver::builder()
+        .relay_any_account()
+        .relay_api(
+            // The URL the bank posts to, which a relay never takes as a target.
+            RelayApi::new("https://relay.example/webhooks/monobank/personal/s3cret")
+                // For you, to manage keys over HTTP without the bank token.
+                .admin_secret(admin_secret.into())
+                // Keys survive a restart; only their SHA-256 is written.
+                // .state_file("relay-state.json")
+                // Behind a reverse proxy: whose X-Forwarded-For to read.
+                .trusted_proxies(["10.0.0.0/8"]),
+        )
+        .build()?;
+    // Money in to one jar, for a family member's program. The key is shown only now.
+    let issued = receiver
+        .relay()
+        .issue_key(
+            KeyRequest::new("family bot").scope(
+                Filter::default()
+                    .accounts(["jar-id"])
+                    .direction(Direction::Credit),
+            ),
+        )
+        .await?;
+    // Serve the API with any HTTP server: method, path, headers, body, client address.
+    let mut headers = HeaderMap::new();
+    headers.insert("x-token", issued.key.expose_secret().parse()?);
+    let answer = receiver
+        .relay()
+        .serve(http::Method::GET, "/relay/v1/whoami", &headers, b"", None)
+        .await;
+    println!("whoami: {}", String::from_utf8_lossy(answer.body()));
+    Ok(())
+}
+// endregion
+
 // region: source
 /// A program that gets its events from a relay: it registers there with the key the
 /// relay issued, and checks every event with the bank's own key, as always.
@@ -102,6 +143,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // A POST the bank never signed: 401 before anything else, nothing relayed.
     let status = on_post(receiver.clone(), HeaderMap::new(), b"{}".to_vec()).await;
     println!("unsigned POST: {status}");
+
+    let admin_secret = std::env::var("MONO_RELAY_ADMIN_SECRET")
+        .unwrap_or_else(|_| "an-example-admin-secret-of-32-chars-or-more".to_owned());
+    relay_with_api(admin_secret).await?;
 
     if let Ok(key) = std::env::var("MONO_RELAY_KEY") {
         let api_url = std::env::var("MONO_RELAY_API")?;

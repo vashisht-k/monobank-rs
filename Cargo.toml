@@ -52,6 +52,7 @@ futures-util = { version = "0.3", default-features = false, features = ["std"] }
 tracing = { version = "0.1", default-features = false, features = ["std", "attributes"] }
 base64 = "0.23"
 getrandom = "0.4"
+subtle = "2"
 k256 = { version = "0.14", default-features = false, features = ["ecdsa", "pem", "std"] }
 p256 = { version = "0.14", default-features = false, features = ["ecdsa", "pem", "std"] }
 sha1 = "0.11"
