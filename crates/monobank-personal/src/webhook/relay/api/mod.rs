@@ -812,8 +812,10 @@ impl Relay {
     /// # Ok(())
     /// # }
     /// ```
-    #[doc(alias = "/relay/v1/info")]
-    #[doc(alias = "/relay/v1/whoami")]
+    // The relay's own paths, not calls to the bank: without the leading `/`, so the
+    // site's map of the bank's endpoints leaves them out.
+    #[doc(alias = "relay/v1/info")]
+    #[doc(alias = "relay/v1/whoami")]
     pub async fn serve(
         &self,
         method: Method,
@@ -866,7 +868,7 @@ impl Relay {
     /// [`KeyError::Scope`] for a request out of bounds; [`KeyError::TooManyKeys`]
     /// when the relay holds [`max_keys`](RelayApi::max_keys) keys;
     /// [`KeyError::State`] when the state file could not be written (no key is held).
-    #[doc(alias = "/relay/v1/keys")]
+    #[doc(alias = "relay/v1/keys")]
     pub async fn issue_key(&self, request: KeyRequest) -> std::result::Result<IssuedKey, KeyError> {
         self.api()?.keys.issue(request.into()).await
     }
@@ -891,7 +893,7 @@ impl Relay {
     /// (an expired key is gone, as a revoked one is); [`KeyError::Invalid`] or
     /// [`KeyError::Scope`]; [`KeyError::State`] when the state file could not be
     /// written (the key is unchanged).
-    #[doc(alias = "/relay/v1/keys/{id}")]
+    #[doc(alias = "relay/v1/keys/{id}")]
     pub async fn update_key(
         &self,
         id: &KeyId,

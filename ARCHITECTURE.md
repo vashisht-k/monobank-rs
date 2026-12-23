@@ -918,7 +918,7 @@ Reports from monobank's developer chat (#71), separate from the API contracts:
   their own handlers to spawn too.
   Relay (`monobank_personal::webhook::relay`, protocol `relay/1` of
   plans/webhook-relay.md, #55; the HTTP API's credentials and keys, #56, are below;
-  targets over HTTP, the bank-compatible endpoints and `adopt_existing` are not built
+  targets over HTTP, the bank-compatible endpoints and `adopt_existing`, #180, are not built
   yet). Options on the same
   receiver builder: `relay_to(url, Filter)` and `relay_to_with(url, predicate)` for
   static targets, `allow_insecure_relay_targets`, `relay_record(deduper)`,

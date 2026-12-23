@@ -4,7 +4,7 @@ Status: draft for the maintainer, 2026-12-16, revised after an independent revie
 same day. Protocol version: `relay/1`. In Rust, done: static targets and the source
 option (#55); the HTTP API's keys and credentials (#56: `/relay/v1/info`, `whoami`,
 `keys`). Still to come: targets over HTTP with the address rules, the bank-compatible
-endpoints and `adopt_existing` (the follow-up issue named in "Order (Rust)").
+endpoints and `adopt_existing` (#180).
 Rust: an option of the personal webhook receiver (#7), after #7.
 Go: the same protocol in go-monobank-sdk; the two must work with each other.
 
@@ -645,7 +645,7 @@ receiver.relay().shutdown(Duration::from_secs(10)).await;
      `account_client_id` sets it; an error text names at most an unknown field (cut to
      64 characters), and only to the account or admin, since the body is read after
      the credential.
-   - Next (its own issue): targets over `/relay/v1/targets` with the address rules,
+   - Next (#180): targets over `/relay/v1/targets` with the address rules,
      the bank-compatible endpoints, `adopt_existing`.
 
 ## Decided (maintainer, 2026-12-16)
